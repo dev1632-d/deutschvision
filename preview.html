@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#f7f6f2" />
+    <title>DeutschVision — local preview</title>
+    <link rel="stylesheet" href="/preview.css" />
+    <script type="importmap">{"imports":{"react":"https://esm.sh/react@19.2.0","react/jsx-runtime":"https://esm.sh/react@19.2.0/jsx-runtime","@huggingface/transformers":"https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1"}}</script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script>
+      (async () => {
+        const source = await fetch('/src/main.jsx', { cache: 'no-store' }).then(response => response.text());
+        const prepared = source
+          .replace("import './style.css';", '')
+          .replace("from 'react';", "from 'https://esm.sh/react@19.2.0';")
+          .replace("from 'react-dom/client';", "from 'https://esm.sh/react-dom@19.2.0/client?external=react';")
+          .replace("from 'lucide-react';", "from 'https://esm.sh/lucide-react@latest?external=react';")
+          .replace("from './data';", `from '${location.origin}/src/data.js';`);
+        const output = Babel.transform(prepared, { presets: ['react'] }).code;
+        const moduleUrl = URL.createObjectURL(new Blob([output], { type: 'text/javascript' }));
+        await import(moduleUrl);
+      })().catch(error => {
+        document.getElementById('root').innerHTML = `<main style="max-width:620px;margin:12vh auto;padding:24px;font:14px system-ui;color:#343630"><h2>Preview couldn’t load</h2><p>${String(error.message || error)}</p><p>Check the browser console and make sure the browser can reach unpkg.com and esm.sh.</p></main>`;
+        console.error(error);
+      });
+    </script>
+  </body>
+</html>
