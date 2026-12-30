@@ -14,6 +14,7 @@ const cap = value => value ? value[0].toUpperCase() + value.slice(1) : '';
 let owlVisionPromise;
 let florencePromise;
 let translatorPromise;
+const translatedObjectCache = new Map();
 const owlExtraTerms = [
   ['Dog','Hund','DER','hoont','Hunde','Other'],['Cat','Katze','DIE','KAT-tseh','Katzen','Other'],['Bird','Vogel','DER','FOH-gel','Vögel','Nature & outdoors'],
   ['Horse','Pferd','DAS','pfert','Pferde','Other'],['Cow','Kuh','DIE','koo','Kühe','Other'],['Sheep','Schaf','DAS','shahf','Schafe','Other'],
@@ -68,6 +69,17 @@ for (const word of owlTerms) {
 }
 const owlPrompts = [...new Set([...owlPromptMap.keys()])];
 
+function boxIoU(a = {}, b = {}) {
+  const left = Math.max(a.xmin || 0, b.xmin || 0);
+  const top = Math.max(a.ymin || 0, b.ymin || 0);
+  const right = Math.min(a.xmax || 0, b.xmax || 0);
+  const bottom = Math.min(a.ymax || 0, b.ymax || 0);
+  const intersection = Math.max(0, right - left) * Math.max(0, bottom - top);
+  const areaA = Math.max(0, (a.xmax || 0) - (a.xmin || 0)) * Math.max(0, (a.ymax || 0) - (a.ymin || 0));
+  const areaB = Math.max(0, (b.xmax || 0) - (b.xmin || 0)) * Math.max(0, (b.ymax || 0) - (b.ymin || 0));
+  return intersection / Math.max(1, areaA + areaB - intersection);
+}
+
 async function identifyWithOwl(dataUrl, setStage) {
   setStage('Loading OWLv2 on this device… first scan may take a little longer');
   const { pipeline, env } = await import('@huggingface/transformers');
@@ -79,57 +91,48 @@ async function identifyWithOwl(dataUrl, setStage) {
   try { detector = await owlVisionPromise; }
   catch (error) { owlVisionPromise = undefined; throw error; }
   setStage('Checking the image with OWLv2…');
-  const dimensions = await new Promise(resolve => {
-    const image = new Image();
-    image.onload = () => resolve({ width: image.naturalWidth, height: image.naturalHeight });
-    image.onerror = () => resolve(null);
-    image.src = dataUrl;
-  });
-  const predictions = await detector(dataUrl, owlPrompts, { top_k: 24, threshold: 0.08 });
-  const candidates = predictions.map(prediction => {
-    const box = prediction.box || {};
-    const area = Math.max(0, (box.xmax - box.xmin) * (box.ymax - box.ymin));
-    const centerX = (box.xmin + box.xmax) / 2;
-    const centerY = (box.ymin + box.ymax) / 2;
-    const dx = dimensions?.width ? centerX / dimensions.width - 0.5 : 0;
-    const dy = dimensions?.height ? centerY / dimensions.height - 0.5 : 0;
-    const centerDistance = Math.hypot(dx, dy) * Math.SQRT2;
-    return { prediction, word: owlPromptMap.get(String(prediction.label).toLowerCase()), area, centerDistance };
-  }).filter(candidate => candidate.word && Number(candidate.prediction.score) >= 0.08 && candidate.centerDistance <= 0.42);
-  const largestArea = Math.max(1, ...candidates.map(candidate => candidate.area));
-  // Rank by both detector confidence and visible size so a large foreground
-  // object wins over a small background detail with a slightly higher score.
-  const rank = candidate => candidate.prediction.score * 0.75
-    + Math.sqrt(candidate.area / largestArea) * 0.15
-    + (1 - candidate.centerDistance) * 0.1;
-  candidates.sort((a, b) => rank(b) - rank(a));
-  const best = candidates[0];
-  if (!best || best.prediction.score < 0.14) return null;
-  let selected = best;
-  if (best.word.english === 'Tablet') {
-    const box = best.prediction.box || {};
-    const aspect = (box.xmax - box.xmin) / Math.max(1, box.ymax - box.ymin);
-    const mobileCandidate = candidates.find(candidate => candidate.word.english === 'Mobile phone'
-      && candidate.prediction.score >= best.prediction.score * 0.55);
-    if (mobileCandidate || aspect >= 1.9) selected = { ...best, word: owlPromptMap.get('mobile phone') };
+  const predictions = await detector(dataUrl, owlPrompts, { top_k: 80, threshold: 0.1 });
+  const candidates = predictions.map(prediction => ({
+    prediction,
+    word: owlPromptMap.get(String(prediction.label).toLowerCase()),
+  })).filter(candidate => candidate.word && Number(candidate.prediction.score) >= 0.16);
+  candidates.sort((a, b) => Number(b.prediction.score) - Number(a.prediction.score));
+
+  const found = new Map();
+  for (const candidate of candidates) {
+    let word = candidate.word;
+    const box = candidate.prediction.box || {};
+    if (word.english === 'Tablet') {
+      const aspect = (box.xmax - box.xmin) / Math.max(1, box.ymax - box.ymin);
+      const phone = candidates.find(item => item.word.english === 'Mobile phone'
+        && item.prediction.score >= candidate.prediction.score * 0.55);
+      if (phone || aspect >= 1.9) word = owlPromptMap.get('mobile phone');
+    }
+    const key = normalizeObjectText(word.english);
+    const prior = found.get(key);
+    if (!prior) {
+      found.set(key, { ...word, confidence: Number(candidate.prediction.score), recognition: 'OWLv2', boxes: [box] });
+      continue;
+    }
+    if (prior.boxes.every(oldBox => boxIoU(oldBox, box) < 0.35)) prior.boxes.push(box);
+    prior.confidence = Math.max(prior.confidence, Number(candidate.prediction.score));
   }
-  return { ...selected.word, confidence: selected.prediction.score, recognition: 'OWLv2' };
+  return [...found.values()].slice(0, 12).map(({ boxes, ...word }) => ({ ...word, count: boxes.length }));
 }
 
 function normalizeObjectText(value) {
   return String(value || '').toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim().replace(/\s+/g, ' ');
 }
 
-function findLibraryWord(caption) {
-  const primary = extractObjectPhrase(caption);
-  if (!primary) return null;
-  const normalizedCaption = ` ${normalizeObjectText(primary)} `;
-  const labels = [...owlPromptMap.keys()].sort((a, b) => b.length - a.length);
-  for (const label of labels) {
+function findLibraryWords(description) {
+  const normalizedDescription = ` ${normalizeObjectText(description)} `;
+  const matches = new Map();
+  const labels = [...owlPromptMap.entries()].sort((a, b) => b[0].length - a[0].length);
+  for (const [label, word] of labels) {
     const normalizedLabel = normalizeObjectText(label);
-    if (normalizedLabel && normalizedCaption.includes(` ${normalizedLabel} `)) return owlPromptMap.get(label);
+    if (normalizedLabel && normalizedDescription.includes(` ${normalizedLabel} `)) matches.set(word.id, word);
   }
-  return null;
+  return [...matches.values()];
 }
 
 function extractObjectPhrase(caption) {
@@ -143,13 +146,13 @@ function extractObjectPhrase(caption) {
   phrase = phrase.replace(/\b(?:is|are|was|were)\b.*$/, '').trim();
   const words = phrase.split(' ').filter(Boolean).slice(0, 5);
   phrase = words.join(' ').replace(/^(?:a|an|the|some)\s+/, '').trim();
-  const genericNouns = new Set(['person', 'people', 'man', 'woman', 'child', 'someone', 'group', 'animal', 'object', 'thing', 'item', 'stuff', 'something', 'shape', 'background', 'surface', 'photo', 'picture', 'image']);
+  const genericNouns = new Set(['person', 'people', 'man', 'woman', 'child', 'someone', 'group', 'animal', 'object', 'thing', 'item', 'stuff', 'something', 'shape', 'background', 'surface', 'photo', 'picture', 'image', 'hand', 'face', 'arm', 'leg', 'finger', 'skin', 'human']);
   if (!phrase || genericNouns.has(phrase.split(' ').at(-1))) return '';
   return phrase;
 }
 
 async function captionImage(dataUrl, setStage) {
-  setStage('Looking closely at the image… first open-world scan downloads a local model');
+  setStage('Finding visible objects… first open-world scan downloads a local model');
   const { Florence2ForConditionalGeneration, AutoProcessor, AutoTokenizer, RawImage, env } = await import('@huggingface/transformers');
   env.allowLocalModels = false;
   env.useBrowserCache = true;
@@ -179,21 +182,33 @@ async function captionImage(dataUrl, setStage) {
   let runtime;
   try { runtime = await florencePromise; }
   catch (error) { florencePromise = undefined; throw error; }
-  setStage('Describing the main object in the image…');
+  setStage('Finding objects across the whole image…');
   const image = await runtime.RawImage.fromURL(dataUrl);
-  const task = '<MORE_DETAILED_CAPTION>';
+  const task = '<DENSE_REGION_CAPTION>';
   const prompts = runtime.processor.construct_prompts(task);
   const [visionInputs, textInputs] = await Promise.all([
     runtime.processor(image), Promise.resolve(runtime.tokenizer(prompts)),
   ]);
-  const generatedIds = await runtime.model.generate({ ...textInputs, ...visionInputs, max_new_tokens: 100 });
+  const generatedIds = await runtime.model.generate({ ...textInputs, ...visionInputs, max_new_tokens: 256 });
   const generatedText = runtime.tokenizer.batch_decode(generatedIds, { skip_special_tokens: false })[0];
   const result = runtime.processor.post_process_generation(generatedText, task, image.size);
-  return String(result?.[task] || '').trim();
+  const regions = result?.[task] || {};
+  const labels = Array.isArray(regions.labels) ? regions.labels.map(label => String(label || '').trim()).filter(Boolean) : [];
+  if (labels.length) return { labels, boxes: Array.isArray(regions.bboxes) ? regions.bboxes : [], caption: labels.join('. ') };
+
+  const captionTask = '<MORE_DETAILED_CAPTION>';
+  const captionPrompts = runtime.processor.construct_prompts(captionTask);
+  const captionIds = await runtime.model.generate({ ...runtime.tokenizer(captionPrompts), ...visionInputs, max_new_tokens: 100 });
+  const captionText = runtime.tokenizer.batch_decode(captionIds, { skip_special_tokens: false })[0];
+  const captionResult = runtime.processor.post_process_generation(captionText, captionTask, image.size);
+  const caption = String(captionResult?.[captionTask] || '').trim();
+  return { labels: caption ? [caption] : [], boxes: [], caption };
 }
 
 async function translateObjectLocally(english, setStage) {
   if (!english) return null;
+  const cacheKey = normalizeObjectText(english);
+  if (translatedObjectCache.has(cacheKey)) return translatedObjectCache.get(cacheKey);
   setStage(`Looking up “${english}” in German…`);
   const { pipeline, env } = await import('@huggingface/transformers');
   env.allowLocalModels = false;
@@ -210,26 +225,45 @@ async function translateObjectLocally(english, setStage) {
   const match = translated.match(/^(der|die|das)\s+(.+)$/i);
   if (!match) return null;
   const article = match[1].toUpperCase();
-  return {
-    id: `open-world-${Date.now()}`, english: cap(english), german: match[2].trim(), article,
+  const word = {
+    id: `open-world-${cacheKey.replace(/ /g, '-')}`, english: cap(english), german: match[2].trim(), article,
     pronunciation: '', plural: '', category: 'Other', confidence: 0.62, recognition: 'On-device open-world',
   };
+  translatedObjectCache.set(cacheKey, word);
+  return word;
 }
 
 async function identifyOpenWorld(dataUrl, setStage) {
-  const caption = await captionImage(dataUrl, setStage);
-  if (!caption) return { caption: '', word: null, english: '' };
-  const libraryWord = findLibraryWord(caption);
-  if (libraryWord) return { caption, word: { ...libraryWord, confidence: 0.72, recognition: 'Image caption + vocabulary library' }, english: libraryWord.english };
-  const english = extractObjectPhrase(caption);
-  if (!english) return { caption, word: null, english: '' };
-  try {
-    const word = await translateObjectLocally(english, setStage);
-    if (word) return { caption, word, english };
-  } catch (error) {
-    console.warn('On-device English to German translation could not start:', error);
+  const regionResult = await captionImage(dataUrl, setStage);
+  const objects = new Map();
+  const labels = regionResult.labels || [];
+  for (const label of labels.slice(0, 10)) {
+    const knownWords = findLibraryWords(label);
+    for (const word of knownWords) objects.set(normalizeObjectText(word.english), {
+      ...word, confidence: 0.76, recognition: 'Florence-2 + vocabulary library',
+    });
+    if (knownWords.length) continue;
+    const english = extractObjectPhrase(label);
+    if (!english || objects.has(normalizeObjectText(english))) continue;
+    try {
+      const word = await translateObjectLocally(english, setStage);
+      if (word) objects.set(normalizeObjectText(word.english), word);
+    } catch (error) {
+      console.warn('On-device English to German translation could not start:', error);
+    }
   }
-  return { caption, word: null, english };
+  return { caption: regionResult.caption || '', objects: [...objects.values()], english: [...objects.values()][0]?.english || '' };
+}
+
+function mergeObjectWords(...groups) {
+  const objects = new Map();
+  for (const word of groups.flat()) {
+    if (!word?.english || !word?.german || !['DER', 'DIE', 'DAS'].includes(String(word.article || '').toUpperCase())) continue;
+    const key = normalizeObjectText(word.english);
+    if (!objects.has(key)) objects.set(key, { ...word, article: String(word.article).toUpperCase() });
+    else objects.get(key).count = Math.max(Number(objects.get(key).count || 1), Number(word.count || 1));
+  }
+  return [...objects.values()].slice(0, 12);
 }
 
 function readSaved() {
@@ -255,7 +289,7 @@ function App() {
   const [scanning, setScanning] = useState(false);
   const [scanStage, setScanStage] = useState('');
   const [preview, setPreview] = useState('');
-  const [result, setResult] = useState(null);
+  const [results, setResults] = useState([]);
   const [error, setError] = useState('');
   const [quizIndex, setQuizIndex] = useState(0);
   const [quizChoice, setQuizChoice] = useState('');
@@ -276,22 +310,6 @@ function App() {
     }
   }, [cameraOn, tab]);
   useEffect(() => { scanningRef.current = scanning; }, [scanning]);
-  useEffect(() => {
-    if (!cameraOn) return;
-    let active = true;
-    let timer;
-    function scanLiveFrame() {
-      if (!active) return;
-      const video = videoRef.current;
-      if (!video || video.readyState < 2 || !video.videoWidth) {
-        timer = setTimeout(scanLiveFrame, 500);
-        return;
-      }
-      identify(video);
-    }
-    timer = setTimeout(scanLiveFrame, 900);
-    return () => { active = false; clearTimeout(timer); };
-  }, [cameraOn]);
   useEffect(() => () => stopCamera(), []);
 
   const matches = useMemo(() => {
@@ -316,7 +334,7 @@ function App() {
   async function startCamera() {
     scanSequenceRef.current += 1;
     scanningRef.current = false;
-    setScanning(false); setScanStage(''); setPreview(''); setResult(null);
+    setScanning(false); setScanStage(''); setPreview(''); setResults([]);
     setError('');
     try {
       if (!navigator.mediaDevices?.getUserMedia) throw new Error('Camera access is not available in this browser. Try uploading a photo instead.');
@@ -344,44 +362,35 @@ function App() {
   async function identify(source, mimeType = 'image/jpeg') {
     const requestId = ++scanSequenceRef.current;
     scanningRef.current = true;
-    setScanning(true); setScanStage('Preparing your photo…'); setError(''); setResult(null);
+    setScanning(true); setScanStage('Preparing your photo…'); setError(''); setResults([]);
     try {
       const blob = source instanceof Blob ? source : await canvasFile(source, mimeType);
       const dataUrl = await blobAsDataUrl(blob);
       if (requestId !== scanSequenceRef.current) return;
       setPreview(dataUrl);
-      let openWorld = { caption: '', word: null, english: '' };
+      let openWorld = { caption: '', objects: [], english: '' };
       let captionError;
       try {
         openWorld = await identifyOpenWorld(dataUrl, setScanStage);
         if (requestId !== scanSequenceRef.current) return;
-        if (openWorld.word) {
-          setError('');
-          setResult({ ...openWorld.word, id: `open-world-${Date.now()}` });
-          stopCamera();
-          return;
-        }
       } catch (localError) {
         captionError = localError;
         console.warn('On-device open-world recognition could not start:', localError);
       }
 
-      // OWLv2 remains a local library fallback if captioning itself could not
-      // produce a usable description. It no longer overrides a real caption
-      // with a weak, unrelated label from its fixed candidate list.
-      if (!openWorld.caption || (!openWorld.english && captionError)) {
-        try {
-          const localWord = await identifyWithOwl(dataUrl, setScanStage);
-          if (requestId !== scanSequenceRef.current) return;
-          if (localWord) {
-            setError('');
-            setResult({ ...localWord, id: `owl-${Date.now()}` });
-            stopCamera();
-            return;
-          }
-        } catch (localError) {
-          console.warn('On-device OWLv2 recognition could not start:', localError);
-        }
+      let localObjects = openWorld.objects || [];
+      try {
+        const owlObjects = await identifyWithOwl(dataUrl, setScanStage);
+        if (requestId !== scanSequenceRef.current) return;
+        localObjects = mergeObjectWords(localObjects, owlObjects);
+      } catch (localError) {
+        console.warn('On-device OWLv2 recognition could not start:', localError);
+      }
+      if (localObjects.length) {
+        setError('');
+        setResults(localObjects.map((word, index) => ({ ...word, id: word.id || `scan-${Date.now()}-${index}` })));
+        stopCamera();
+        return;
       }
 
       if (requestId !== scanSequenceRef.current) return;
@@ -390,7 +399,7 @@ function App() {
       try {
         response = await fetch('/api/identify', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ image: String(dataUrl).split(',')[1], mimeType: 'image/jpeg', caption: openWorld.caption }),
+        body: JSON.stringify({ image: String(dataUrl).split(',')[1], mimeType: 'image/jpeg', caption: openWorld.caption }),
         });
       } catch {
         if (requestId !== scanSequenceRef.current) return;
@@ -402,15 +411,18 @@ function App() {
       if (requestId !== scanSequenceRef.current) return;
       if (!response.ok) {
         const detected = openWorld.english ? ` I identified the image as “${openWorld.english}.”` : '';
-        if (response.status === 401 && !openWorld.english) throw new Error('I couldn’t confidently name one main object in that image, so I didn’t guess a German word. Try a closer crop with one object in focus.');
-        if (response.status === 503 && !openWorld.english) throw new Error('I couldn’t confidently name one main object in that image, so I didn’t guess a German word. Try a closer crop with one object in focus.');
+        if (response.status === 401 && !openWorld.english) throw new Error('I couldn’t confidently name the objects in that image. Try a brighter photo with the objects clearly in view.');
+        if (response.status === 503 && !openWorld.english) throw new Error('I couldn’t confidently name the objects in that image. Try a brighter photo with the objects clearly in view.');
         if (response.status === 401) throw new Error(`I identified the image, but couldn’t confirm a German noun and article offline.${detected} The server fallback key is invalid.`);
         if (response.status === 503) throw new Error(`I identified the image, but couldn’t confirm a German noun and article offline.${detected} The server fallback is not configured.`);
-        if (response.status === 422 && captionError) throw new Error('I couldn’t confidently name one main object in that photo. Try a closer crop with one object in focus.');
-        throw new Error(payload.error || 'I couldn’t identify that one. Try another photo.');
+        if (response.status === 422 && captionError) throw new Error('I couldn’t confidently name any objects in that photo. Try brighter lighting and keep the objects in focus.');
+        throw new Error(payload.error || 'I couldn’t identify objects in that photo. Try another image.');
       }
+      const serverObjects = Array.isArray(payload.objects) ? payload.objects : [payload];
+      const identifiedObjects = mergeObjectWords(serverObjects);
+      if (!identifiedObjects.length) throw new Error('I couldn’t confidently name any objects in that photo. Try brighter lighting and keep the objects in focus.');
       setError('');
-      setResult({ ...payload, id: `scan-${Date.now()}`, category: payload.category || 'Other' });
+      setResults(identifiedObjects.map((word, index) => ({ ...word, id: word.id || `server-${Date.now()}-${index}`, category: word.category || 'Other' })));
       stopCamera();
     } catch (e) {
       if (requestId === scanSequenceRef.current) setError(e.message || 'I couldn’t identify that one. Try another photo.');
@@ -423,7 +435,18 @@ function App() {
   }
 
   function capture() {
-    if (videoRef.current) identify(videoRef.current);
+    const video = videoRef.current;
+    if (!video || video.readyState < 2 || !video.videoWidth) {
+      setError('The camera is still getting ready. Wait a moment, then tap Capture objects.');
+      return;
+    }
+    identify(video);
+  }
+
+  function retake() {
+    scanSequenceRef.current += 1;
+    scanningRef.current = false;
+    setScanning(false); setScanStage(''); setPreview(''); setError(''); setResults([]);
   }
 
   async function onFileChange(event) {
@@ -431,7 +454,7 @@ function App() {
     if (!file) return;
     scanSequenceRef.current += 1;
     scanningRef.current = false;
-    setScanning(false); setScanStage(''); setError(''); setResult(null); setPreview('');
+    setScanning(false); setScanStage(''); setError(''); setResults([]); setPreview('');
     setCameraOn(false); streamRef.current?.getTracks().forEach(track => track.stop()); streamRef.current = null;
     try { const blob = await canvasFile(await createImageBitmap(file), file.type); identify(blob); }
     catch (e) { setError(e.message || 'Could not open that image. Try a JPEG or PNG file.'); }
@@ -455,7 +478,7 @@ function App() {
 
   function isSaved(word) { return saved.some(item => item.german.toLowerCase() === word.german.toLowerCase() && item.article === word.article); }
 
-  function anotherScan() { setResult(null); setPreview(''); setError(''); startCamera(); }
+  function anotherScan() { setResults([]); setPreview(''); setError(''); startCamera(); }
 
   function chooseTab(next) {
     setTab(next); setMobileMenu(false); setError('');
@@ -512,10 +535,10 @@ function App() {
         {tab === 'scan' && <>
           <div className="page-heading scan-heading"><div><div className="eyebrow"><span className="eyebrow-line" /> YOUR EVERYDAY GERMAN</div><h1>See it. <em>Say it.</em> Learn it.</h1><p>Point your camera at something around you and discover its German name.</p></div><div className="heading-chip"><Sparkles size={15} /> AI-powered learning</div></div>
           <div className="scan-layout">
-            <section className={cx('camera-panel', result && 'has-result')}>
-              <div className="camera-topline"><div className="camera-label"><span className={cx('camera-status', cameraOn && 'on')} />{cameraOn ? 'CAMERA LIVE' : result ? 'SCAN COMPLETE' : 'READY TO DISCOVER'}</div><div className="camera-top-actions"><ShieldCheck size={15} /><span>Private & secure</span></div></div>
+            <section className={cx('camera-panel', results.length > 0 && 'has-result')}>
+              <div className="camera-topline"><div className="camera-label"><span className={cx('camera-status', cameraOn && 'on')} />{cameraOn ? 'CAMERA LIVE' : results.length ? 'SCAN COMPLETE' : 'READY TO DISCOVER'}</div><div className="camera-top-actions"><ShieldCheck size={15} /><span>Private & secure</span></div></div>
               <div className="viewfinder">
-                {cameraOn && !preview && <video ref={videoRef} autoPlay muted playsInline className="live-video" />}
+                {cameraOn && <video ref={videoRef} autoPlay muted playsInline className={cx('live-video', preview && 'live-video-hidden')} />}
                 {preview ? <img className="captured-image" src={preview} alt="Captured object" /> : null}
                 {!cameraOn && !preview && <div className="camera-idle">
                   <div className="viewfinder-grid" />
@@ -524,23 +547,23 @@ function App() {
                   <div className="scan-hint"><ScanLine size={16} /> FRAME AN OBJECT TO BEGIN</div>
                   <span className="corner corner-tl" /><span className="corner corner-tr" /><span className="corner corner-bl" /><span className="corner corner-br" />
                 </div>}
-                {scanning && <div className="scan-overlay"><div className="scan-beam" /><div className="scan-loading"><span className="spin-icon"><LoaderCircle size={26} /></span><b>{scanStage || 'Taking a closer look…'}</b><span>Finding the right German word</span></div><div className="scan-corner sc-tl" /><div className="scan-corner sc-tr" /><div className="scan-corner sc-bl" /><div className="scan-corner sc-br" /></div>}
-                {cameraOn && <div className="live-pill"><span /> {scanning ? 'Live view · checking' : 'Live view'}</div>}
+                {scanning && <div className="scan-overlay"><div className="scan-beam" /><div className="scan-loading"><span className="spin-icon"><LoaderCircle size={26} /></span><b>{scanStage || 'Taking a closer look…'}</b><span>Finding visible objects and German words</span></div><div className="scan-corner sc-tl" /><div className="scan-corner sc-tr" /><div className="scan-corner sc-bl" /><div className="scan-corner sc-br" /></div>}
+                {cameraOn && <div className="live-pill"><span /> {preview ? 'Captured frame' : 'Live view'}</div>}
               </div>
               {error && <div className="error-banner"><div className="error-symbol">!</div><span>{error}</span><button onClick={() => setError('')} aria-label="Dismiss"><X size={16} /></button></div>}
-              {!result ? <div className="camera-controls">
-                <div className="control-copy"><b>{cameraOn ? (scanning ? 'Looking at the live image' : 'Camera is ready') : 'Start with your camera'}</b><span>{cameraOn ? 'We scan once when the camera opens. Tap capture to try again.' : 'Or choose a photo from your device.'}</span></div>
+              {!results.length ? <div className="camera-controls">
+                <div className="control-copy"><b>{cameraOn ? (scanning ? 'Identifying your captured image' : preview ? 'Review your captured image' : 'Camera is ready') : 'Start with your camera'}</b><span>{cameraOn ? (preview ? 'Retake the frame or capture it again when you are ready.' : 'Frame one or more objects, then tap Capture objects.') : 'Or choose a photo from your device.'}</span></div>
                 <div className="control-buttons">
-                  {cameraOn ? <><button className="capture-button" onClick={capture} disabled={scanning}><span className="capture-ring"><span /></span><b>Capture object</b></button><button className="icon-button subtle" onClick={stopCamera} aria-label="Close camera"><X size={17} /></button></> : <>
+                  {cameraOn ? <>{preview && !scanning && <button className="upload-button retake-button" onClick={retake}>Retake</button>}<button className="capture-button" onClick={capture} disabled={scanning}><span className="capture-ring"><span /></span><b>{scanning ? 'Identifying…' : 'Capture objects'}</b></button><button className="icon-button subtle" onClick={stopCamera} aria-label="Close camera"><X size={17} /></button></> : <>
                     <button className="primary-button" onClick={startCamera} disabled={scanning}><ScanLine size={17} /> LIVE CAMERA</button>
                     <button className="upload-button" onClick={() => fileRef.current?.click()} disabled={scanning}><ImagePlus size={17} /><span>Upload photo</span></button>
                   </>}
                 </div>
                 <input ref={fileRef} type="file" accept="image/jpeg,image/png,image/webp" onChange={onFileChange} hidden />
-              </div> : <ResultCard word={result} saved={isSaved(result)} onSave={() => toggleSave(result)} onSpeak={() => speak(result)} onAnother={anotherScan} />}
+              </div> : <ResultCard words={results} isSaved={isSaved} onSave={toggleSave} onSpeak={speak} onAnother={anotherScan} />}
               <div className="vision-note vision-note-ready">
                 <span className="vision-note-dot" />
-                Florence-2 describes the image and searches the library first. Vague labels are rejected; unfamiliar objects are translated on-device.
+                Florence-2 finds objects across the image, then OWLv2 checks for additional familiar objects. Unfamiliar object names are translated on-device.
               </div>
             </section>
 
@@ -584,8 +607,20 @@ function App() {
   </div>;
 }
 
-function ResultCard({ word, saved, onSave, onSpeak, onAnother }) {
-  return <div className="result-card"><div className="result-top"><div className="result-success"><span><Check size={13} /></span> OBJECT IDENTIFIED</div><button className={cx('icon-button save-icon', saved && 'saved')} onClick={onSave} aria-label={saved ? 'Remove from collection' : 'Save word'}>{saved ? <BookmarkCheck size={18} /> : <Bookmark size={18} />}</button></div><div className="result-grid"><div className="result-language"><span>ENGLISH</span><b>{word.english}</b></div><div className="result-arrow"><ArrowRight size={17} /></div><div className="result-language german-result"><span>GERMAN</span><b>{cap(word.article.toLowerCase())} {word.german}</b></div></div><div className="result-details"><div><span>PRONUNCIATION</span><b className="pronunciation-text">{word.pronunciation ? `/${word.pronunciation}/` : 'Hear it below'}</b></div><div className="article-block"><span>ARTICLE</span><b className={`article-badge article-${word.article.toLowerCase()}`}>{word.article}</b></div>{word.plural && <div><span>PLURAL</span><b>{word.plural}</b></div>}</div><div className="result-actions"><button className="listen-button" onClick={onSpeak}><Volume2 size={17} /> Hear German pronunciation</button><button className="another-button" onClick={onAnother}><ScanLine size={16} /> Scan another object</button></div></div>;
+function ResultCard({ words, isSaved, onSave, onSpeak, onAnother }) {
+  return <div className="result-card">
+    <div className="result-top"><div className="result-success"><span><Check size={13} /></span> {words.length} OBJECT{words.length === 1 ? '' : 'S'} IDENTIFIED</div></div>
+    <div className="identified-object-list">{words.map((word, index) => {
+      const saved = isSaved(word);
+      return <article className="identified-object" key={`${word.id || word.english}-${index}`}>
+        <div className="identified-object-heading"><span>OBJECT {String(index + 1).padStart(2, '0')}{word.count > 1 ? ` · ${word.count} VISIBLE` : ''}</span><button className={cx('icon-button save-icon', saved && 'saved')} onClick={() => onSave(word)} aria-label={saved ? `Remove ${word.english} from collection` : `Save ${word.english}`} >{saved ? <BookmarkCheck size={18} /> : <Bookmark size={18} />}</button></div>
+        <div className="result-grid"><div className="result-language"><span>ENGLISH</span><b>{word.english}</b></div><div className="result-arrow"><ArrowRight size={17} /></div><div className="result-language german-result"><span>GERMAN</span><b>{cap(word.article.toLowerCase())} {word.german}</b></div></div>
+        <div className="result-details"><div><span>PRONUNCIATION</span><b className="pronunciation-text">{word.pronunciation ? `/${word.pronunciation}/` : 'Hear it below'}</b></div><div className="article-block"><span>ARTICLE</span><b className={`article-badge article-${word.article.toLowerCase()}`}>{word.article}</b></div>{word.plural && <div><span>PLURAL</span><b>{word.plural}</b></div>}</div>
+        <button className="listen-button identified-listen" onClick={() => onSpeak(word)}><Volume2 size={17} /> Hear {word.german}</button>
+      </article>;
+    })}</div>
+    <div className="result-actions"><button className="another-button" onClick={onAnother}><ScanLine size={16} /> Scan another image</button></div>
+  </div>;
 }
 
 function WordCard({ word, saved, onSave, onSpeak }) {
