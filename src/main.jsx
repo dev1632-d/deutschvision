@@ -2,8 +2,8 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
   ArrowRight, BookOpen, Bookmark, BookmarkCheck, Check, ChevronDown, ChevronLeft, ChevronRight,
-  CircleHelp, Clock3, Compass, Crown, Flame, Focus, FolderOpen, Headphones, ImagePlus, Languages,
-  Leaf, LoaderCircle, LogIn, LogOut, Menu, Mic2, Play, Plus, ScanLine, Search, ShieldCheck, Sparkles,
+  CircleHelp, Clock3, Crown, Flame, Focus, FolderOpen, Headphones, ImagePlus, Languages,
+  LoaderCircle, LogIn, LogOut, Menu, Mic2, Play, Plus, ScanLine, Search, ShieldCheck, Sparkles,
   UserRound, Volume2, WandSparkles, X, Zap,
 } from 'lucide-react';
 import { categories, dailyWord, vocabulary } from './data';
@@ -11,6 +11,26 @@ import './style.css';
 
 const cx = (...parts) => parts.filter(Boolean).join(' ');
 const cap = value => value ? value[0].toUpperCase() + value.slice(1) : '';
+const wordEmojiMap = {
+  chair: '🪑', table: '🪵', door: '🚪', window: '🪟', bed: '🛏️', lamp: '💡', sofa: '🛋️', mirror: '🪞', clock: '🕰️', key: '🔑',
+  cup: '☕', plate: '🍽️', fork: '🍴', spoon: '🥄', knife: '🔪', bottle: '🍼', pillow: '🛏️', blanket: '🧣', plant: '🪴', vase: '🏺',
+  apple: '🍎', banana: '🍌', bread: '🍞', water: '💧', milk: '🥛', coffee: '☕', tea: '🍵', egg: '🥚', cheese: '🧀', tomato: '🍅',
+  potato: '🥔', carrot: '🥕', orange: '🍊', strawberry: '🍓', rice: '🍚', pasta: '🍝', fish: '🐟', chicken: '🍗', cake: '🍰', juice: '🧃', butter: '🧈',
+  'mobile phone': '📱', phone: '📱', laptop: '💻', television: '📺', headphones: '🎧', camera: '📷', keyboard: '⌨️', mouse: '🖱️', monitor: '🖥️', speaker: '🔊',
+  tablet: '📲', charger: '🔌', radio: '📻', printer: '🖨️', 'remote control': '🎛️', 'game controller': '🎮', shirt: '👕', shoes: '👟', jacket: '🧥', watch: '⌚',
+  trousers: '👖', dress: '👗', sock: '🧦', hat: '🧢', coat: '🧥', sweater: '🧶', scarf: '🧣', glove: '🧤', belt: '👖', handbag: '👜', sunglasses: '🕶️',
+  book: '📚', pen: '🖊️', pencil: '✏️', notebook: '📓', bag: '🎒', eraser: '🩹', ruler: '📏', scissors: '✂️', paper: '📄', marker: '🖍️', glue: '🧴',
+  folder: '📁', envelope: '✉️', desk: '🖥️', stapler: '📎', tree: '🌳', flower: '🌼', sun: '☀️', cloud: '☁️', mountain: '⛰️', river: '🌊', leaf: '🍃',
+  rock: '🪨', bicycle: '🚲', car: '🚗', bus: '🚌', train: '🚆', umbrella: '☂️', ball: '⚽', backpack: '🎒', dog: '🐕', cat: '🐈', bird: '🐦', horse: '🐎',
+};
+const categoryEmojiMap = { Household: '🏠', 'Food & drinks': '🍎', Electronics: '💻', Clothing: '🧥', Stationery: '✏️', 'Nature & outdoors': '🌿', Other: '✨' };
+const wordEmoji = word => {
+  const english = String(word?.english || '').trim().toLocaleLowerCase();
+  const exact = wordEmojiMap[english];
+  if (exact) return exact;
+  const related = Object.keys(wordEmojiMap).sort((a, b) => b.length - a.length).find(label => english.includes(label));
+  return wordEmojiMap[related] || categoryEmojiMap[word?.category] || '✨';
+};
 let owlVisionPromise;
 let florencePromise;
 let translatorPromise;
@@ -411,7 +431,7 @@ function App() {
       const blob = source instanceof Blob ? source : await canvasFile(source, mimeType);
       const dataUrl = await blobAsDataUrl(blob);
       if (requestId !== scanSequenceRef.current) return;
-      setPreview(dataUrl);
+      morphUpdate(() => setPreview(dataUrl));
       let openWorld = { caption: '', objects: [], english: '' };
       let captionError;
       try {
@@ -431,8 +451,10 @@ function App() {
         console.warn('On-device OWLv2 recognition could not start:', localError);
       }
       if (localObjects.length) {
-        setError('');
-        setResults(localObjects.map((word, index) => ({ ...word, id: word.id || `scan-${Date.now()}-${index}` })));
+        morphUpdate(() => {
+          setError('');
+          setResults(localObjects.map((word, index) => ({ ...word, id: word.id || `scan-${Date.now()}-${index}` })));
+        });
         stopCamera();
         return;
       }
@@ -465,8 +487,10 @@ function App() {
       const serverObjects = Array.isArray(payload.objects) ? payload.objects : [payload];
       const identifiedObjects = mergeObjectWords(serverObjects);
       if (!identifiedObjects.length) throw new Error('I couldn’t confidently name any objects in that photo. Try brighter lighting and keep the objects in focus.');
-      setError('');
-      setResults(identifiedObjects.map((word, index) => ({ ...word, id: word.id || `server-${Date.now()}-${index}`, category: word.category || 'Other' })));
+      morphUpdate(() => {
+        setError('');
+        setResults(identifiedObjects.map((word, index) => ({ ...word, id: word.id || `server-${Date.now()}-${index}`, category: word.category || 'Other' })));
+      });
       stopCamera();
     } catch (e) {
       if (requestId === scanSequenceRef.current) setError(e.message || 'I couldn’t identify that one. Try another photo.');
@@ -594,8 +618,16 @@ function App() {
   function anotherScan() { setResults([]); setPreview(''); setError(''); startCamera(); }
 
   function chooseTab(next) {
-    setTab(next); setMobileMenu(false); setError('');
+    if (next !== tab) morphUpdate(() => setTab(next));
+    setMobileMenu(false); setError('');
     if (next !== 'scan') stopCamera();
+  }
+
+  function morphUpdate(update) {
+    if (typeof document.startViewTransition === 'function' && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      try { document.startViewTransition(update); return; } catch { /* Use the CSS entrance animation as a fallback. */ }
+    }
+    update();
   }
 
   const navItems = [
@@ -654,22 +686,22 @@ function App() {
         <button className="mobile-menu" onClick={() => setMobileMenu(!mobileMenu)} aria-label="Open menu"><Menu size={20} /></button>
         <div className="breadcrumb"><span>Workspace</span><ChevronRight size={14} /><b>{navItems.find(item => item.id === tab)?.label}</b></div>
         <div className="topbar-right">
-          <div className="top-search"><Search size={16} /><input value={search} onChange={e => { setSearch(e.target.value); if (e.target.value) setTab('learn'); }} placeholder="Search German words..." /><kbd>⌘ K</kbd></div>
+          <div className="top-search"><Search size={16} /><input value={search} onChange={e => { setSearch(e.target.value); if (e.target.value) chooseTab('learn'); }} placeholder="Search German words..." /><kbd>⌘ K</kbd></div>
           <div className="top-divider" />
           <button className="streak-pill"><Flame size={15} fill="currentColor" /> 3 <span>day streak</span></button>
           <button className="help-button" aria-label="Help"><CircleHelp size={19} /></button>
         </div>
       </header>
 
-      <div className="page-wrap">
+      <div className="page-wrap" key={tab}>
         {tab === 'scan' && <>
           <div className="page-heading scan-heading"><div><div className="eyebrow"><span className="eyebrow-line" /> YOUR EVERYDAY GERMAN</div><h1>See it. <em>Say it.</em> Learn it.</h1><p>Point your camera at something around you and discover its German name.</p></div><div className="heading-chip"><Sparkles size={15} /> AI-powered learning</div></div>
           <div className="scan-layout">
             <section className={cx('camera-panel', results.length > 0 && 'has-result')}>
               <div className="camera-topline"><div className="camera-label"><span className={cx('camera-status', cameraOn && 'on')} />{cameraOn ? 'CAMERA LIVE' : results.length ? 'SCAN COMPLETE' : 'READY TO DISCOVER'}</div><div className="camera-top-actions"><ShieldCheck size={15} /><span>Private & secure</span></div></div>
               <div className="viewfinder">
-                {cameraOn && <video ref={videoRef} autoPlay muted playsInline className={cx('live-video', preview && 'live-video-hidden')} />}
-                {preview ? <img className="captured-image" src={preview} alt="Captured object" /> : null}
+                {cameraOn && <video ref={videoRef} autoPlay muted playsInline className={cx('live-video', preview && 'live-video-hidden')} style={!preview ? { viewTransitionName: 'scan-frame' } : undefined} />}
+                {preview ? <img className="captured-image" src={preview} alt="Captured object" style={{ viewTransitionName: 'scan-frame' }} /> : null}
                 {!cameraOn && !preview && <div className="camera-idle">
                   <div className="viewfinder-grid" />
                   <div className="lens-orbit orbit-one" /><div className="lens-orbit orbit-two" />
@@ -700,7 +732,7 @@ function App() {
             <aside className="scan-aside">
               <div className="daily-card">
                 <div className="daily-top"><div className="daily-icon"><Sparkles size={17} /></div><span>WORD OF THE DAY</span><div className="daily-date">TODAY</div></div>
-                <div className="daily-german">{dailyWord.german}<sup>{dailyWord.article.toLowerCase()}</sup></div>
+                <div className="daily-german"><span className="daily-emoji" aria-hidden="true">{wordEmoji(dailyWord)}</span>{dailyWord.german}<sup>{dailyWord.article.toLowerCase()}</sup></div>
                 <div className="daily-english">{dailyWord.english} <span>·</span> noun</div>
                 <div className="daily-pronunciation"><Volume2 size={14} /> /{dailyWord.pronunciation}/</div>
                 <div className="daily-rule" />
@@ -727,7 +759,7 @@ function App() {
         {tab === 'quiz' && <>
           <div className="page-heading quiz-heading"><div><div className="eyebrow"><span className="eyebrow-line" /> QUICK PRACTICE</div><h1>Make it <em>stick.</em></h1><p>A little practice goes a long way. Find the German word.</p></div><div className="quiz-stats"><span><Flame size={15} fill="currentColor" /> 3 day streak</span><span><Crown size={15} /> {quizScore} correct</span></div></div>
           <div className="quiz-wrap"><div className="quiz-progress-row"><span>ROUND {String(quizRound).padStart(2, '0')}</span><div className="quiz-progress"><span style={{ width: `${((quizIndex % 5) + 1) * 20}%` }} /></div><span>{(quizIndex % 5) + 1} / 5</span></div>
-            <div className="quiz-card"><div className="quiz-kicker"><span className="quiz-spark"><Sparkles size={15} /></span> TRANSLATE THIS WORD</div><h2>{quizItems.target.english}<span>What is it in German?</span></h2><div className="quiz-options">{quizItems.options.map(option => { const correct = quizChoice && option.id === quizItems.target.id; const wrong = quizChoice === option.id && !correct; return <button key={option.id} className={cx('quiz-option', quizChoice && correct && 'correct', wrong && 'wrong', quizChoice && 'answered')} disabled={!!quizChoice} onClick={() => { setQuizChoice(option.id); if (option.id === quizItems.target.id) setQuizScore(n => n + 1); }}><span className="option-radio">{correct ? <Check size={15} /> : wrong ? <X size={15} /> : null}</span><span>{cap(option.article.toLowerCase())} {option.german}</span><span className="option-letter">{String.fromCharCode(65 + quizItems.options.indexOf(option))}</span></button>; })}</div>
+            <div className="quiz-card"><div className="quiz-kicker"><span className="quiz-spark"><Sparkles size={15} /></span> TRANSLATE THIS WORD</div><h2><span className="quiz-word-emoji" aria-hidden="true">{wordEmoji(quizItems.target)}</span><span className="quiz-word-copy">{quizItems.target.english}<small>What is it in German?</small></span></h2><div className="quiz-options">{quizItems.options.map(option => { const correct = quizChoice && option.id === quizItems.target.id; const wrong = quizChoice === option.id && !correct; return <button key={option.id} className={cx('quiz-option', quizChoice && correct && 'correct', wrong && 'wrong', quizChoice && 'answered')} disabled={!!quizChoice} onClick={() => { setQuizChoice(option.id); if (option.id === quizItems.target.id) setQuizScore(n => n + 1); }}><span className="option-radio">{correct ? <Check size={15} /> : wrong ? <X size={15} /> : null}</span><span>{cap(option.article.toLowerCase())} {option.german}</span><span className="option-letter">{String.fromCharCode(65 + quizItems.options.indexOf(option))}</span></button>; })}</div>
               {quizChoice && <div className={cx('quiz-feedback', quizChoice === quizItems.target.id ? 'good' : 'try-again')}><div>{quizChoice === quizItems.target.id ? <Check size={16} /> : <span>↺</span>}</div><span><b>{quizChoice === quizItems.target.id ? 'Nice work!' : 'Not quite — keep going!'}</b><small>{quizChoice === quizItems.target.id ? 'You got it.' : `The answer is ${cap(quizItems.target.article.toLowerCase())} ${quizItems.target.german}.`}</small></span><button onClick={() => { if ((quizIndex + 1) % 5 === 0) setQuizRound(n => n + 1); setQuizIndex(n => n + 1); setQuizChoice(''); }}>Next word <ArrowRight size={14} /></button></div>}
             </div><div className="quiz-footnote"><ShieldCheck size={15} /> Short sessions help new words stay with you.</div>
           </div>
@@ -744,7 +776,7 @@ function ResultCard({ words, isSaved, onSave, onSpeak, onAnother }) {
       const saved = isSaved(word);
       return <article className="identified-object" key={`${word.id || word.english}-${index}`}>
         <div className="identified-object-heading"><span>OBJECT {String(index + 1).padStart(2, '0')}{word.count > 1 ? ` · ${word.count} VISIBLE` : ''}</span><button className={cx('icon-button save-icon', saved && 'saved')} onClick={() => onSave(word)} aria-label={saved ? `Remove ${word.english} from collection` : `Save ${word.english}`} >{saved ? <BookmarkCheck size={18} /> : <Bookmark size={18} />}</button></div>
-        <div className="result-grid"><div className="result-language"><span>ENGLISH</span><b>{word.english}</b></div><div className="result-arrow"><ArrowRight size={17} /></div><div className="result-language german-result"><span>GERMAN</span><b>{cap(word.article.toLowerCase())} {word.german}</b></div></div>
+        <div className="result-grid"><div className="result-language"><span>ENGLISH</span><b><span className="result-emoji" aria-hidden="true">{wordEmoji(word)}</span>{word.english}</b></div><div className="result-arrow"><ArrowRight size={17} /></div><div className="result-language german-result"><span>GERMAN</span><b>{cap(word.article.toLowerCase())} {word.german}</b></div></div>
         <div className="result-details"><div><span>PRONUNCIATION</span><b className="pronunciation-text">{word.pronunciation ? `/${word.pronunciation}/` : 'Hear it below'}</b></div><div className="article-block"><span>ARTICLE</span><b className={`article-badge article-${word.article.toLowerCase()}`}>{word.article}</b></div>{word.plural && <div><span>PLURAL</span><b>{word.plural}</b></div>}</div>
         <button className="listen-button identified-listen" onClick={() => onSpeak(word)}><Volume2 size={17} /> Hear {word.german}</button>
       </article>;
@@ -789,20 +821,12 @@ function AuthScreen({ mode, setMode, name, setName, password, setPassword, error
 }
 
 function WordCard({ word, saved, onSave, onSpeak }) {
-  return <article className="word-card"><div className="word-card-top"><span className={`word-category-icon icon-${word.category.split(' ')[0].toLowerCase()}`}><CategoryGlyph category={word.category} /></span><button className={cx('word-save', saved && 'saved')} onClick={onSave} aria-label={saved ? 'Remove saved word' : 'Save word'}>{saved ? <BookmarkCheck size={17} /> : <Bookmark size={17} />}</button></div><div className="word-english">{word.english}</div><div className="word-german"><span className={`article-dot article-${word.article.toLowerCase()}`}>{word.article.toLowerCase()}</span>{word.german}</div><div className="word-meta"><span>/{word.pronunciation}/</span><span className="meta-separator">·</span><span>plural: {word.plural}</span></div><div className="word-card-bottom"><span className="word-category-label">{word.category}</span><button onClick={onSpeak} aria-label={`Hear ${word.german}`}><Volume2 size={16} /></button></div></article>;
+  const tone = String(word.category || 'Other').toLowerCase().replace(/[^a-z]+/g, '-');
+  return <article className="word-card"><div className="word-card-top"><div className={`word-art art-${tone}`} style={{ viewTransitionName: `word-art-${String(word.id).replace(/[^a-z0-9-]/gi, '-')}` }} role="img" aria-label={`${word.english} illustration`}><span className="word-art-orbit" /><span className="word-art-emoji" aria-hidden="true">{wordEmoji(word)}</span><span className="word-art-glint" aria-hidden="true">✦</span><span className="word-art-category">{word.category}</span></div><button className={cx('word-save', saved && 'saved')} onClick={onSave} aria-label={saved ? 'Remove saved word' : 'Save word'}>{saved ? <BookmarkCheck size={17} /> : <Bookmark size={17} />}</button></div><div className="word-english">{word.english}</div><div className="word-german"><span className={`article-dot article-${word.article.toLowerCase()}`}>{word.article.toLowerCase()}</span>{word.german}</div><div className="word-meta"><span>/{word.pronunciation}/</span><span className="meta-separator">·</span><span>plural: {word.plural}</span></div><div className="word-card-bottom"><span className="word-category-label">{word.category}</span><button onClick={onSpeak} aria-label={`Hear ${word.german}`}><Volume2 size={16} /></button></div></article>;
 }
 
 function WordTile({ word, onSpeak, onSave, saved }) {
-  return <div className="mini-word"><div className="mini-word-icon"><span>{word.article.toLowerCase()}</span></div><div className="mini-word-copy"><b>{word.german}</b><span>{word.english}</span></div><button onClick={onSpeak} aria-label="Hear pronunciation"><Volume2 size={15} /></button><button className={cx('mini-save', saved && 'saved')} onClick={onSave} aria-label="Save word">{saved ? <BookmarkCheck size={15} /> : <Plus size={15} />}</button></div>;
-}
-
-function CategoryGlyph({ category }) {
-  if (category === 'Household') return <Compass size={17} />;
-  if (category === 'Food & drinks') return <Leaf size={17} />;
-  if (category === 'Electronics') return <Zap size={17} />;
-  if (category === 'Clothing') return <Sparkles size={17} />;
-  if (category === 'Stationery') return <BookOpen size={17} />;
-  return <Compass size={17} />;
+  return <div className="mini-word"><div className="mini-word-icon"><span className="mini-word-emoji" aria-hidden="true">{wordEmoji(word)}</span><small>{word.article.toLowerCase()}</small></div><div className="mini-word-copy"><b>{word.german}</b><span>{word.english}</span></div><button onClick={onSpeak} aria-label="Hear pronunciation"><Volume2 size={15} /></button><button className={cx('mini-save', saved && 'saved')} onClick={onSave} aria-label="Save word">{saved ? <BookmarkCheck size={15} /> : <Plus size={15} />}</button></div>;
 }
 
 createRoot(document.getElementById('root')).render(<App />);
