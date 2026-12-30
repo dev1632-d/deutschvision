@@ -1,6 +1,6 @@
 # DeutschVision
 
-DeutschVision is a React and Tailwind learning app for discovering German words from the objects around you. It includes live camera capture, photo uploads, AI image recognition, speech playback, searchable vocabulary, saved words, a daily word, categories, and a quick quiz.
+DeutschVision is a React and Tailwind learning app for discovering German words from the objects around you. The camera waits for the learner to tap Capture objects, then Florence-2 dense-region captions and OWLv2 scan the full frame for multiple visible objects. Results show each English and German noun, article, pronunciation, and plural where available. Photo uploads, speech playback, searchable vocabulary, saved words, a daily word, categories, and a quick quiz are also included.
 
 ## Run it locally
 
@@ -25,7 +25,7 @@ The repository includes `vercel.json` and a serverless `api/identify.js` route. 
 
 - Saved words are stored in the current browser's local storage.
 - Pronunciation uses the browser's German text-to-speech voice when available.
-- The app first describes the image on the device with Florence-2 and searches the existing vocabulary library using the main object phrase. Vague descriptions such as “white object” are rejected rather than translated into a made-up learning result. If the object is outside the library, an on-device English-to-German model translates it and reads the article from the model's definite noun phrase. This avoids adding a one-off vocabulary entry for each new photo.
-- OWLv2 remains a local fallback when the image caption model cannot provide a usable description. It no longer gets to replace a clear image caption with an unrelated high-scoring library label.
+- After a learner taps Capture objects, the app uses Florence-2 dense-region captions and OWLv2 to find multiple visible objects. It searches the vocabulary library for familiar nouns and uses an on-device English-to-German model for unfamiliar objects. Vague descriptions such as “white object” are rejected rather than translated into made-up learning results.
+- OWLv2 supplements the dense-region captions so known objects across the frame can be returned together instead of choosing just one highest-scoring label.
 - On-device models are downloaded from Hugging Face and cached by the browser. The first open-world scan can take a while and uses more bandwidth than a library match. A valid `OPENAI_API_KEY` is an optional server fallback if the local models fail to return a reliable translation and article.
 - If the vision service is not configured or an image is unclear, the app shows an actionable message instead of inventing a result.
