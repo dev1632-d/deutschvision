@@ -24,6 +24,7 @@ The repository includes `vercel.json` and a serverless `api/identify.js` route. 
 ## Notes
 
 - Saved words are stored in the current browser's local storage.
+- The sign-up and login screen supports up to two local demo profiles. Each profile has its own saved-word collection. Profiles are stored in this browser only and do not sync between devices.
 - Pronunciation uses the browser's German text-to-speech voice when available.
 - After a learner taps Capture objects, the app uses Florence-2 dense-region captions and OWLv2 to find multiple visible objects. It searches the vocabulary library for familiar nouns and uses an on-device English-to-German model for unfamiliar objects. Vague descriptions such as “white object” are rejected rather than translated into made-up learning results.
 - OWLv2 supplements the dense-region captions so known objects across the frame can be returned together instead of choosing just one highest-scoring label.
