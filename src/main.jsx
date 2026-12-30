@@ -3,8 +3,8 @@ import { createRoot } from 'react-dom/client';
 import {
   ArrowRight, BookOpen, Bookmark, BookmarkCheck, Check, ChevronDown, ChevronLeft, ChevronRight,
   CircleHelp, Clock3, Compass, Crown, Flame, Focus, FolderOpen, Headphones, ImagePlus, Languages,
-  Leaf, LoaderCircle, Menu, Mic2, Play, Plus, ScanLine, Search, Settings2, ShieldCheck, Sparkles,
-  Volume2, WandSparkles, X, Zap,
+  Leaf, LoaderCircle, LogIn, LogOut, Menu, Mic2, Play, Plus, ScanLine, Search, ShieldCheck, Sparkles,
+  UserRound, Volume2, WandSparkles, X, Zap,
 } from 'lucide-react';
 import { categories, dailyWord, vocabulary } from './data';
 import './style.css';
@@ -266,9 +266,44 @@ function mergeObjectWords(...groups) {
   return [...objects.values()].slice(0, 12);
 }
 
-function readSaved() {
-  try { return JSON.parse(localStorage.getItem('deutschvision-saved') || '[]'); }
-  catch { return []; }
+const PROFILES_KEY = 'deutschvision-profiles-v1';
+const ACTIVE_PROFILE_KEY = 'deutschvision-active-profile-v1';
+const profileSavedKey = profileId => `deutschvision-profile-${profileId}-saved-v1`;
+
+function readProfiles() {
+  try {
+    const profiles = JSON.parse(localStorage.getItem(PROFILES_KEY) || '[]');
+    return Array.isArray(profiles) ? profiles.filter(profile => profile?.id && profile?.name && profile?.salt && profile?.passwordHash) : [];
+  } catch { return []; }
+}
+
+function readProfileSaved(profileId) {
+  if (!profileId) return [];
+  try {
+    const words = JSON.parse(localStorage.getItem(profileSavedKey(profileId)) || '[]');
+    return Array.isArray(words) ? words : [];
+  } catch { return []; }
+}
+
+function readActiveProfile() {
+  try {
+    const profileId = localStorage.getItem(ACTIVE_PROFILE_KEY);
+    return readProfiles().find(profile => profile.id === profileId) || null;
+  } catch { return null; }
+}
+
+function encodeBase64(bytes) {
+  return btoa(Array.from(bytes, byte => String.fromCharCode(byte)).join(''));
+}
+
+async function derivePasswordHash(password, salt) {
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt: Uint8Array.from(atob(salt), char => char.charCodeAt(0)), iterations: 160000, hash: 'SHA-256' }, key, 256);
+  return encodeBase64(new Uint8Array(bits));
+}
+
+function makeProfileId() {
+  return crypto.randomUUID?.() || `profile-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
 
 function blobAsDataUrl(blob) {
@@ -281,10 +316,17 @@ function blobAsDataUrl(blob) {
 }
 
 function App() {
+  const [profiles, setProfiles] = useState(readProfiles);
+  const [activeProfile, setActiveProfile] = useState(readActiveProfile);
+  const [authMode, setAuthMode] = useState(() => readProfiles().length ? 'login' : 'signup');
+  const [authName, setAuthName] = useState('');
+  const [authPassword, setAuthPassword] = useState('');
+  const [authError, setAuthError] = useState('');
+  const [authBusy, setAuthBusy] = useState(false);
   const [tab, setTab] = useState('scan');
   const [category, setCategory] = useState('All words');
   const [search, setSearch] = useState('');
-  const [saved, setSaved] = useState(readSaved);
+  const [saved, setSaved] = useState(() => readProfileSaved(readActiveProfile()?.id));
   const [cameraOn, setCameraOn] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [scanStage, setScanStage] = useState('');
@@ -302,7 +344,9 @@ function App() {
   const scanningRef = useRef(false);
   const scanSequenceRef = useRef(0);
 
-  useEffect(() => localStorage.setItem('deutschvision-saved', JSON.stringify(saved)), [saved]);
+  useEffect(() => {
+    if (activeProfile?.id) localStorage.setItem(profileSavedKey(activeProfile.id), JSON.stringify(saved));
+  }, [saved, activeProfile?.id]);
   useEffect(() => {
     if (cameraOn && streamRef.current && videoRef.current) {
       videoRef.current.srcObject = streamRef.current;
@@ -478,6 +522,75 @@ function App() {
 
   function isSaved(word) { return saved.some(item => item.german.toLowerCase() === word.german.toLowerCase() && item.article === word.article); }
 
+  async function submitAuth(event) {
+    event.preventDefault();
+    setAuthError('');
+    const name = authName.trim().replace(/\s+/g, ' ');
+    if (name.length < 2 || name.length > 32) { setAuthError('Choose a profile name between 2 and 32 characters.'); return; }
+    if (authPassword.length < 8) { setAuthError('Use a password with at least 8 characters.'); return; }
+    if (!window.crypto?.subtle) { setAuthError('Password protection is unavailable in this browser. Open the secure HTTPS version or use localhost.'); return; }
+
+    setAuthBusy(true);
+    try {
+      const storedProfiles = readProfiles();
+      const normalizedName = name.toLocaleLowerCase();
+      if (authMode === 'signup') {
+        if (storedProfiles.length >= 2) {
+          setAuthError('This demo supports two local profiles. Log in with one of the existing profile names.');
+          return;
+        }
+        if (storedProfiles.some(profile => profile.name.toLocaleLowerCase() === normalizedName)) {
+          setAuthError('That profile name is already in use on this device. Choose another name or log in.');
+          return;
+        }
+        const saltBytes = crypto.getRandomValues(new Uint8Array(16));
+        const salt = encodeBase64(saltBytes);
+        const profile = { id: makeProfileId(), name, salt, passwordHash: await derivePasswordHash(authPassword, salt), createdAt: new Date().toISOString() };
+        const nextProfiles = [...storedProfiles, profile];
+        localStorage.setItem(PROFILES_KEY, JSON.stringify(nextProfiles));
+        let initialSaved = [];
+        if (storedProfiles.length === 0) {
+          try {
+            const legacySaved = JSON.parse(localStorage.getItem('deutschvision-saved') || '[]');
+            if (Array.isArray(legacySaved)) initialSaved = legacySaved;
+          } catch { /* Ignore old invalid data. */ }
+          localStorage.removeItem('deutschvision-saved');
+        }
+        localStorage.setItem(profileSavedKey(profile.id), JSON.stringify(initialSaved));
+        localStorage.setItem(ACTIVE_PROFILE_KEY, profile.id);
+        setProfiles(nextProfiles);
+        setSaved(initialSaved);
+        setActiveProfile(profile);
+      } else {
+        const profile = storedProfiles.find(item => item.name.toLocaleLowerCase() === normalizedName);
+        if (!profile || await derivePasswordHash(authPassword, profile.salt) !== profile.passwordHash) {
+          setAuthError('Profile name or password doesn’t match.');
+          return;
+        }
+        localStorage.setItem(ACTIVE_PROFILE_KEY, profile.id);
+        setProfiles(storedProfiles);
+        setSaved(readProfileSaved(profile.id));
+        setActiveProfile(profile);
+      }
+      setAuthPassword('');
+      setTab('scan');
+    } catch {
+      setAuthError('Could not save this profile in your browser. Check storage settings and try again.');
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  function logOut() {
+    stopCamera();
+    scanSequenceRef.current += 1;
+    localStorage.removeItem(ACTIVE_PROFILE_KEY);
+    setActiveProfile(null);
+    setSaved([]);
+    setResults([]); setPreview(''); setError(''); setSearch(''); setCategory('All words'); setTab('scan');
+    setAuthMode('login'); setAuthName(''); setAuthPassword(''); setAuthError('');
+  }
+
   function anotherScan() { setResults([]); setPreview(''); setError(''); startCamera(); }
 
   function chooseTab(next) {
@@ -491,6 +604,19 @@ function App() {
     { id: 'saved', label: 'My collection', icon: Bookmark },
     { id: 'quiz', label: 'Quick quiz', icon: CircleHelp },
   ];
+
+  if (!activeProfile) return <AuthScreen
+    mode={authMode}
+    setMode={mode => { setAuthMode(mode); setAuthError(''); setAuthPassword(''); }}
+    name={authName}
+    setName={setAuthName}
+    password={authPassword}
+    setPassword={setAuthPassword}
+    error={authError}
+    busy={authBusy}
+    onSubmit={submitAuth}
+    profileCount={profiles.length}
+  />;
 
   return <div className="app-shell">
     <aside className={cx('sidebar', mobileMenu && 'sidebar-open')}>
@@ -515,7 +641,11 @@ function App() {
       </div>
       <div className="sidebar-bottom">
         <div className="streak-card"><div className="streak-icon"><Flame size={17} fill="currentColor" /></div><div><b>3 day streak</b><span>Keep your momentum</span></div><ChevronRight size={15} className="streak-arrow" /></div>
-        <div className="profile-row"><div className="avatar">DV</div><div className="profile-copy"><b>Language learner</b><span>Level A1 · Beginner</span></div><Settings2 size={17} className="profile-settings" /></div>
+        <button className="profile-row profile-logout" onClick={logOut} title="Log out of this profile">
+          <div className="avatar">{activeProfile.name.split(/\s+/).map(part => part[0]).join('').slice(0, 2).toUpperCase()}</div>
+          <div className="profile-copy"><b>{activeProfile.name}</b><span>Local learner profile</span></div>
+          <LogOut size={16} className="profile-settings" />
+        </button>
       </div>
     </aside>
 
@@ -621,6 +751,41 @@ function ResultCard({ words, isSaved, onSave, onSpeak, onAnother }) {
     })}</div>
     <div className="result-actions"><button className="another-button" onClick={onAnother}><ScanLine size={16} /> Scan another image</button></div>
   </div>;
+}
+
+function AuthScreen({ mode, setMode, name, setName, password, setPassword, error, busy, onSubmit, profileCount }) {
+  const signingUp = mode === 'signup';
+  return <main className="auth-page">
+    <div className="auth-brand"><div className="brand-mark"><span /><span /><span /></div><span className="brand-name">Deutsch<span>Vision</span></span></div>
+    <section className="auth-layout">
+      <div className="auth-intro">
+        <div className="eyebrow"><span className="eyebrow-line" /> YOUR EVERYDAY GERMAN</div>
+        <h1>Your words.<br /><em>Your progress.</em></h1>
+        <p>Make a learner profile to keep your saved German words in your own collection on this device.</p>
+        <div className="auth-feature-list">
+          <div><span><BookmarkCheck size={17} /></span><div><b>Your own word collection</b><small>Saved words stay with the profile you use.</small></div></div>
+          <div><span><UserRound size={17} /></span><div><b>Separate learner profiles</b><small>Share this browser without sharing collections.</small></div></div>
+        </div>
+      </div>
+      <div className="auth-card">
+        <div className="auth-card-icon"><UserRound size={21} /></div>
+        <div className="auth-kicker">LEARN AT YOUR PACE</div>
+        <h2>{signingUp ? 'Create your profile' : 'Welcome back'}</h2>
+        <p className="auth-subtitle">{signingUp ? 'Choose a profile name and password to get started.' : 'Log in to open your personal word collection.'}</p>
+        <form onSubmit={onSubmit} className="auth-form">
+          <label htmlFor="profile-name">PROFILE NAME</label>
+          <input id="profile-name" value={name} onChange={event => setName(event.target.value)} placeholder="For example, Alex" autoComplete="username" maxLength={32} required />
+          <label htmlFor="profile-password">PASSWORD</label>
+          <input id="profile-password" type="password" value={password} onChange={event => setPassword(event.target.value)} placeholder="At least 8 characters" autoComplete={signingUp ? 'new-password' : 'current-password'} minLength={8} required />
+          {error && <div className="auth-error" role="alert">{error}</div>}
+          <button className="auth-submit" type="submit" disabled={busy}>{busy ? 'Opening profile…' : signingUp ? 'Create profile' : 'Log in'} {signingUp ? <ArrowRight size={16} /> : <LogIn size={16} />}</button>
+        </form>
+        {profileCount < 2 ? <div className="auth-toggle">{signingUp ? 'Already have a profile?' : profileCount ? 'New to DeutschVision?' : 'First time here?'} <button type="button" onClick={() => setMode(signingUp ? 'login' : 'signup')}>{signingUp ? 'Log in' : 'Create a profile'}</button></div> : <div className="auth-limit-note">Two demo profiles are already set up in this browser.</div>}
+        <div className="auth-local-note"><ShieldCheck size={15} /><span>Demo mode supports up to two profiles on this browser. Clearing browser data removes them.</span></div>
+      </div>
+    </section>
+    <div className="auth-footer">A calmer way to build everyday German <span>·</span> DER · DIE · DAS</div>
+  </main>;
 }
 
 function WordCard({ word, saved, onSave, onSpeak }) {
